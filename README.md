@@ -18,6 +18,15 @@ and reattach from any machine, without digging through `tmux ls` / `tmux attach`
 shellhub is a thin bash wrapper (~200 lines) that adds named sessions, a status dashboard,
 and output tailing on top of tmux — nothing else.
 
+**The AI-agent angle (the problem this was built to solve).** When an AI agent drives your
+machine through a plain terminal tool, its work is invisible: you can't see what it started,
+and it can't easily watch a long-running command either. shellhub closes that loop — the
+agent starts every long-lived command as `shellhub run <name> -- ...` and verifies it with
+`shellhub logs <name>`, while you can run `shellhub ls` at any moment to see every session
+the agent has open, tail its output without attaching, and jump in live with `shellhub
+attach <name>`. The named sessions become a shared, human-readable trail of exactly what
+the agent is running on your machine.
+
 ## Requirements
 
 - `bash` (4.0+)
