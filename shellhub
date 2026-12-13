@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# shellhub — persistent named command sessions on tmux + status monitor.
+# Sessions survive terminal close / SSH drops; reattach from anywhere.
+#
+# Usage:
+#   shellhub run <name> [--dry-run] -- <command...>   start command in named session
+#   shellhub ls | ps | status                         dashboard: state/pid/uptime/last line
+#   shellhub logs <name> [-n N]                       last N lines of output (default 20)
+#   shellhub attach <name>                            attach to session
+#   shellhub kill <name>                              kill session + command
+#   shellhub clean                                    remove sessions whose command exited
+#
+# Implementation notes (pitfalls baked in):
+#   - tmux -F format strings emit literal '\t', NOT real tabs -> never split on tabs.
+#   - tmux target strings are ambiguous for numeric session names ('-t 0' can
+#     resolve to another session's window) -> always resolve name -> pane id
+#     (#{pane_id}, e.g. %2) via pane_for and target that instead.
+#   - send-keys types literal text into the pane shell -> argv must be re-quoted
+#     with printf %q or quoting is lost (';'/' ' would break the command).
+#   - dead panes report an EMPTY pane_pid -> keep it out of the format string
+#     (a blank field shifts every later field left); query pid per live pane.
+set -euo pipefail
+
+LOGDIR="${SHELLHUB_LOG_DIR:-$HOME/.local/state/shellhub}"
+LOG="$LOGDIR/shellhub.log"
+PANES_FMT='#{pane_dead} #{session_created} #{session_attached} #{pane_id} #{session_name}'
+
+log() { mkdir -p "$LOGDIR"; printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG" 2>/dev/null || true; }
+die() { echo "shellhub: $*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+shellhub — persistent command sessions (tmux wrapper)
+
+  shellhub run <name> [--dry-run] -- <command...>   start command in a named session
+  shellhub ls | ps | status                         dashboard: state/pid/attached/uptime/last line
+  shellhub logs <name> [-n N]                       last N lines of output (default 20)
+  shellhub attach <name>                            attach to session (tmux attach)
+  shellhub kill <name>                              kill session + command
+  shellhub clean                                    remove sessions whose command exited
+  shellhub help                                     this help
+EOF
+}
+
+need_tmux() { command -v tmux >/dev/null 2>&1 || die "tmux not installed"; }
+
+# pane_for <session-name> -> echoes first pane id (e.g. %2) of that session.
+# Exact name match; names are the LAST field of PANES_FMT so spaces in names work.
+pane_for() {
+  local want="$1" dead created attached pane_id name
+  while read -r dead created attached pane_id name; do
+    [ -n "$name" ] || continue
+    if [ "$name" = "$want" ]; then printf '%s\n' "$pane_id"; return 0; fi
+  done < <(tmux list-panes -a -F "$PANES_FMT" 2>/dev/null)
+  return 1
+}
+
+need_session() { pane_for "$1" >/dev/null 2>&1 || die "no session '$1' (see: shellhub ls)"; }
+
+cmd_run() {
+  local name="" dry=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --dry-run) dry=1; shift ;;
+      --) shift; break ;;
+      -*) die "unknown flag: $1" ;;
+      *) if [ -z "$name" ]; then name="$1"; shift; else die "unexpected arg: $1"; fi ;;
+    esac
+  done
+  [ -n "$name" ] || { usage; exit 1; }
+  [ $# -gt 0 ] || die "no command given (use: shellhub run <name> -- <cmd>)"
+  need_tmux
+  if pane_for "$name" >/dev/null 2>&1; then
+    die "session '$name' already exists — attach or kill it first"
+  fi
+
+  # Re-quote every argv element: send-keys types literal text, so the pane
+  # shell must receive ONE properly quoted command line.
+  local cmd_str
+  cmd_str=$(printf '%q ' "$@")
+
+  if [ "$dry" = 1 ]; then
+    echo "[dry-run] would run:"
+    echo "  tmux new-session -d -s '$name'"
+    echo "  tmux set-option -p -t <pane-of-$name> remain-on-exit on"
+    echo "  tmux send-keys -t <pane-of-$name> -- $cmd_str Enter"
+    log "dry-run run $name: $*"
+    return 0
+  fi
+
+  tmux new-session -d -s "$name"
+  local pane
+  pane=$(pane_for "$name") || die "internal error: session '$name' vanished after create"
+  tmux set-option -p -t "$pane" remain-on-exit on
+  tmux send-keys -t "$pane" -- "$cmd_str" Enter
+  log "run $name: $*"
+  echo "started session '$name'  (shellhub ls / logs $name / attach $name / kill $name)"
+}
+
+cmd_ls() {
+  need_tmux
+  if ! tmux info >/dev/null 2>&1; then
+    echo "(no tmux server running — no sessions)"
+    return 0
+  fi
+  printf '%-16s %-8s %-8s %-4s %-9s %s\n' NAME STATE PID ATT UPTIME LAST-OUTPUT
+  local -A seen=()
+  local dead created attached pane_id name state up att last secs pid
+  while read -r dead created attached pane_id name; do
+    [ -n "$name" ] || continue
+    [ -n "${seen[$name]:-}" ] && continue        # one row per session (first pane)
+    seen[$name]=1
+    if [ "$dead" = "1" ]; then
+      state="exited"; up="--"; pid="-"
+    else
+      state="running"
+      pid=$(tmux display-message -p -t "$pane_id" '#{pane_pid}' 2>/dev/null || echo "-")
+    fi
+    if [ "$dead" = "0" ]; then
+      secs=$(( $(date +%s) - created )); [ "$secs" -lt 0 ] && secs=0
+      up=$(printf '%02d:%02d:%02d' $((secs/3600)) $((secs%3600/60)) $((secs%60)))
+    fi
+    att="-"; [ "$attached" != "0" ] && att="yes"
+    last=$(tmux capture-pane -p -t "$pane_id" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -1)
+    printf '%-16s %-8s %-8s %-4s %-9s %s\n' "$name" "$state" "$pid" "$att" "$up" "${last:--}"
+  done < <(tmux list-panes -a -F "$PANES_FMT" 2>/dev/null)
+}
+
+cmd_logs() {
+  local name="${1:-}"
+  [ -n "$name" ] || { usage; exit 1; }
+  shift || true
+  local n=20
+  if [ "${1:-}" = "-n" ]; then n="${2:-20}"; shift 2 || shift 1; fi
+  need_session "$name"
+  local pane; pane=$(pane_for "$name")
+  tmux capture-pane -p -S "-$n" -t "$pane"
+}
+
+cmd_attach() {
+  local name="${1:-}"
+  [ -n "$name" ] || { usage; exit 1; }
+  need_session "$name"
+  local pane; pane=$(pane_for "$name")
+  exec tmux attach-session -t "$pane"
+}
+
+cmd_kill() {
+  local name="${1:-}"
+  [ -n "$name" ] || { usage; exit 1; }
+  need_session "$name"
+  local pane; pane=$(pane_for "$name")
+  tmux kill-session -t "$pane"
+  log "kill $name"
+  echo "killed session '$name'"
+}
+
+cmd_clean() {
+  need_tmux
+  tmux info >/dev/null 2>&1 || { echo "no sessions"; return 0; }
+  local -A tot=() deadp=()
+  local d created attached pane_id name found=0 pane
+  while read -r d created attached pane_id name; do
+    [ -n "$name" ] || continue
+    tot[$name]=$(( ${tot[$name]:-0} + 1 ))
+    [ "$d" = "1" ] && deadp[$name]=$(( ${deadp[$name]:-0} + 1 ))
+  done < <(tmux list-panes -a -F "$PANES_FMT" 2>/dev/null)
+  for name in "${!tot[@]}"; do
+    if [ "${tot[$name]}" = "${deadp[$name]:-0}" ]; then
+      pane=$(pane_for "$name") || continue
+      tmux kill-session -t "$pane" 2>/dev/null && { echo "removed exited session '$name'"; log "clean $name"; found=1; }
+    fi
+  done
+  [ "$found" = 1 ] || echo "no exited sessions to clean"
+}
+
+main() {
+  local sub="${1:-help}"
+  [ $# -gt 0 ] && shift
+  case "$sub" in
+    run)            cmd_run "$@" ;;
+    ls|ps|status)   cmd_ls ;;
+    logs|log|tail)  cmd_logs "$@" ;;
+    attach)         cmd_attach "$@" ;;
+    kill)           cmd_kill "$@" ;;
+    clean)          cmd_clean ;;
+    help|-h|--help) usage ;;
+    *) usage; exit 1 ;;
+  esac
+}
+
+main "$@"
