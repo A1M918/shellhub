@@ -124,6 +124,113 @@ Raw tmux automation has sharp edges; shellhub works around three that bit us in 
 
 If you script tmux yourself, these are the bugs to watch for.
 
+## Notes for Agent
+
+<details>
+<summary><strong>Installation + SKILL.md</strong> — for AI agents setting up shellhub (click to expand)</summary>
+
+### Installation
+
+```bash
+git clone https://github.com/A1M918/shellhub.git
+cd shellhub
+./install.sh            # copy to ~/bin  (or: ./install.sh --link to symlink this repo)
+```
+
+- Requires `tmux` on `PATH`; the install directory (default `~/bin`) must be on `PATH`.
+- `--link` mode makes the clone the source of truth — edits to the repo apply instantly.
+- `./install.sh --dry-run` previews every action before it runs.
+- Verify with `shellhub help` and `shellhub ls`.
+
+### Standing directive (how to use shellhub)
+
+- Long-lived / background commands (servers, builds, watchers, loops) → run via
+  `shellhub run <name> -- <cmd>` with a descriptive kebab-case name. Quick one-shot
+  commands stay on the normal terminal tool.
+- Check `shellhub ls` before starting a session; REUSE an existing session for that
+  purpose instead of creating a duplicate.
+- After starting, verify with `shellhub logs <name>` twice a few seconds apart — output
+  must advance. `running` alone is not proof (a dead shell sitting at a prompt also shows
+  running).
+- Report the session name to the human so they can `shellhub attach <name>` and watch.
+
+### SKILL.md
+
+Save the following as your agent's skill file (for Hermes Agent:
+`~/.hermes/skills/shellhub/SKILL.md`):
+
+```markdown
+---
+name: shellhub
+description: "Use for long-lived commands needing persistent sessions."
+version: 1.1.0
+author: A1M918
+license: MIT
+metadata:
+  hermes:
+    tags: [tmux, sessions, background, monitoring, shell]
+    related_skills: []
+---
+
+# shellhub — persistent command sessions
+
+## When to Use
+
+- Running a command that must outlive the current terminal (servers, builds, watchers, loops).
+- Checking whether a background command is still alive, or watching its output without attaching.
+- Resuming work from another machine over SSH after a disconnect.
+
+`shellhub` is a tmux wrapper for long-running commands that must survive terminal close /
+SSH drops and stay monitorable without attaching. Standing directive: run long-lived /
+background commands through shellhub, not bare terminal calls. The clone of this repo is
+the source of truth; `install.sh --link` symlinks `~/bin/shellhub` to it.
+
+## Commands
+
+| Command | Purpose |
+|---|---|
+| `shellhub run <name> --dry-run -- <cmd>` | Preview the tmux invocation |
+| `shellhub run <name> -- <cmd...>` | Start cmd in a named detached session |
+| `shellhub ls` | Dashboard: state / pid / attached / uptime / last output line |
+| `shellhub logs <name> [-n N]` | Tail output without attaching |
+| `shellhub attach <name>` | Live attach (detach: Ctrl-b d) |
+| `shellhub kill <name>` | Stop session + command |
+| `shellhub clean` | Remove sessions whose command exited |
+
+## Workflow
+
+0. Naming: every session gets a descriptive kebab-case name (`time-loop`, `dev-server`,
+   `fw-build`) — humans find/connect via `shellhub ls` + `shellhub attach <name>`. REUSE:
+   check `shellhub ls` first; if a session for that purpose exists, reuse it instead of
+   creating a duplicate.
+1. Long-running command → `shellhub run <name> -- <cmd>`.
+2. Verify it actually runs: capture `shellhub logs <name>` twice a few seconds apart —
+   timestamps/lines must advance. A session showing `running` can just be a dead shell
+   sitting at a prompt (e.g. after a parse error), so state alone is not proof.
+3. Report the session name plus the monitor/kill commands to the user.
+4. Leave the session running unless asked to kill it; kill broken sessions before
+   re-running a fresh one (names must be unique).
+
+## tmux scripting pitfalls (baked into shellhub; apply to ANY tmux automation)
+
+- `tmux -F` format strings emit literal `\t`, not real tabs — never split fields on tabs.
+  Use space-separated fields and put the free-text field (session name) LAST so
+  `read a b c name` absorbs spaces inside it.
+- Session names as `-t` targets are ambiguous when numeric (`-t 0` can resolve to another
+  session's window). Resolve name → pane id (`#{pane_id}`) via `list-panes -a` and target
+  the pane id.
+- `send-keys` types literal text into the pane's shell — re-quote each argv element with
+  `printf '%q '` or quoting is lost and `;`/spaces break the command (symptom: pane's
+  shell shows a parse error while state still reads running).
+- Dead panes report an EMPTY `pane_pid` — including it in a format string produces a
+  blank field that shifts all later fields left (dead sessions silently vanish from
+  listings). Keep `pane_pid` out of the format string; query it per live pane via
+  `tmux display-message -p -t <pane_id> '#{pane_pid}'`.
+- `remain-on-exit` is a PANE option: `tmux set-option -p -t <pane> remain-on-exit on`.
+```
+
+</details>
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
